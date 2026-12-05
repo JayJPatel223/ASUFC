@@ -26,7 +26,7 @@ const kinds = ['cash', 'credit'] as const;
 const labels = {cash: 'Cash', credit: 'Purchasing credits'};
 const amount = (row: Spend, kind: Kind) => kind === 'cash' ? row.cash_cents : row.credit_cents;
 
-export function FinancialInsights({api, year, programs}: {api: Api; year: string; programs: Program[]}) {
+export function FinancialInsights({api, year, programs, stamp = 0}: {api: Api; year: string; programs: Program[]; stamp?: number}) {
   const [program, setProgram] = useState('');
   const [result, setResult] = useState<Insights | null>(null);
   const [error, setError] = useState('');
@@ -43,7 +43,7 @@ export function FinancialInsights({api, year, programs}: {api: Api; year: string
       if (active) setError(failure.message);
     });
     return () => { active = false; };
-  }, [api, program, version, year]);
+  }, [api, program, stamp, version, year]);
 
   return <>
     <section className="panel">

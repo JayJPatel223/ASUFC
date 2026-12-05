@@ -24,8 +24,8 @@ from starlette.staticfiles import StaticFiles
 import uvicorn
 
 from .credentials import validate_password
-from .desktop_backup import BLOCK, BackupError, LedgerNotEmpty, restore_empty_ledger, write_backup
-from .main import app, db, initialize_schema, safe_validation_error, staff
+from .desktop_backup import BLOCK, BackupError, LedgerNotEmpty, restore_empty_ledger, restored_counts, write_backup
+from .main import app, audit, db, initialize_schema, safe_validation_error, staff
 
 DESKTOP_COOKIE = "asufc_desktop_session"
 
@@ -131,6 +131,8 @@ def restore_local_backup(payload: RestoreRequest):
     try:
         with Path(payload.path).open("rb") as file, db() as connection:
             restore_empty_ledger(connection, file, payload.passphrase)
+            # Recorded in the same transaction, after the restored history.
+            audit(connection, "backup_restored", "ledger", 0, {"records": restored_counts(connection)})
     except LedgerNotEmpty as error:
         raise HTTPException(409, str(error)) from None
     except psycopg.errors.LockNotAvailable:
@@ -301,10 +303,27 @@ def main():
     except ValueError as error:
         announce("error", message=str(error))
         return 1
-    except (OSError, subprocess.SubprocessError, psycopg.Error, RuntimeError):
-        announce("error", message="The local ledger could not start. Check the application log or contact support.")
+    except (OSError, subprocess.SubprocessError, psycopg.Error, RuntimeError) as error:
+        announce("error", message=startup_problem(error, args.state_dir))
         return 1
     return 0
+
+
+def startup_problem(error, state_dir):
+    """Explain a failed start in terms staff can act on, naming the file or folder involved."""
+    target = getattr(error, "filename", None) or state_dir
+    # Windows reports a file locked by another program (often an antivirus scan) as a permission error.
+    if isinstance(error, OSError) and getattr(error, "winerror", None) in (32, 33):
+        return (f"Another program is using {target}. Close other copies of ASUFC Finance, wait for any antivirus "
+                "scan to finish, then reopen the app.")
+    if isinstance(error, PermissionError):
+        return (f"ASUFC Finance was not allowed to use {target}. Check that your Windows account can change this "
+                "folder, and ask IT to allow ASUFC Finance in antivirus or Controlled folder access. Then reopen the app.")
+    if isinstance(error, FileNotFoundError):
+        return (f"An ASUFC Finance program file is missing: {target}. Security software may have quarantined it. "
+                "Restore it from quarantine or reinstall ASUFC Finance, then reopen the app.")
+    return (f"The local ledger could not start. Details are in desktop.log and postgres.log in {state_dir}. "
+            "Send these to support if reopening the app does not help.")
 
 
 if __name__ == "__main__":

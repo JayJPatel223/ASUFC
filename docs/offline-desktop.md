@@ -24,6 +24,15 @@ Before handing over the app, install it with networking disabled on the designat
 
 Windows and macOS unsigned workflow artifacts are development candidates. An authorized repository maintainer can run **Offline staff runtime** on `main` with **Sign Windows and macOS packages** enabled after institutional signing credentials are configured. The workflow accepts a macOS Developer ID Application certificate through `DESKTOP_MAC_CSC_LINK` and `DESKTOP_MAC_CSC_KEY_PASSWORD`, and App Store Connect notarization credentials through `DESKTOP_APPLE_API_KEY_BASE64`, `DESKTOP_APPLE_API_KEY_ID` and `DESKTOP_APPLE_API_ISSUER`. The Windows PFX integration uses `DESKTOP_WIN_CSC_LINK` and `DESKTOP_WIN_CSC_KEY_PASSWORD`. It checks the installed signature or app notarization before uploading signed artifacts. Hardware-backed or managed Windows signing requires the corresponding institutional setup.
 
+## Windows acceptance checks
+
+CI cannot exercise every condition on the designated staff computer. Before handover, check the following on that computer and record the result:
+
+- Install and open the app as the designated standard user, with networking disabled.
+- Use the app at the computer's normal display scaling and at 150%, at full screen and in a narrow window. Browser tests cover common Windows sizes from 100% to 200% scaling and the desktop window's minimum size.
+- With the institution's antivirus active, record a purchase, attach a receipt, save a backup, close the app and reopen it. If startup reports a blocked or missing file, use the folder or file named in the message to request an exclusion or restore the file from quarantine.
+- Close the app during a save, or power the computer off, then reopen it and run **Reconciliation**. Each change is saved completely or not at all.
+
 ## Development build
 
 Build the staff frontend with `npm ci` and `npm run build` in `frontend/`. In a Python 3.12 virtual environment, install the backend development requirements and PyInstaller. From the repository root, run `python scripts/stage_desktop_runtime.py --output desktop/runtime` in a clean staging directory. Use `npm ci` in `desktop/`, followed by `npm run package` to produce the candidate for the current computer. The automated workflow defines the package checks for each supported target.

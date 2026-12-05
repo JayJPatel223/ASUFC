@@ -9,10 +9,12 @@ export type Budget={id:number;funding_id:number;funding_name:string;program_code
 export type Transaction={original_id:number|null;replacement_id:number|null;status:'confirmed'|'voided';void_reason:string|null;voided_at:string|null;id:number;purchase_date:string;supplier:string;purchase_type:string;description:string;cents:number;allocations:{budget_id:number;program:string;funding:string;kind:string;academic_year:string;cents:number}[]};
 export type Dashboard={funding:{kind:string;received:number;expected:number;spent:number;carried_in:number;carried_out:number;capacity:number}[];programs:{program_code:string;allocated:number;spent:number}[];pending?:{count:number;cents:number}};
 export type Api=<T>(path:string,method?:string,body?:unknown,format?:'blob')=>Promise<T>;
+const unreachable='The finance service could not be reached. Each change is saved completely or not at all; refresh to check whether your last change was recorded before trying again.';
 export function makeApi():Api {
  return async <T>(path:string,method='GET',body?:unknown,format?:'blob'):Promise<T>=>{
-  const response=await fetch('/api'+path,{method,headers:{'X-ASUFC-Request':'1','Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body),cache:'no-store',credentials:'same-origin'});
-  if(!response.ok){const error=await response.json().catch(()=>null);throw new Error(typeof error?.detail==='string'?error.detail:response.status===401?'Staff session expired or invalid credentials':'Request failed ('+response.status+')');}
+  // A lost connection can happen after the server saved a change, so ask staff to check before repeating it.
+  const response=await fetch('/api'+path,{method,headers:{'X-ASUFC-Request':'1','Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body),cache:'no-store',credentials:'same-origin'}).catch(()=>{throw new Error(unreachable)});
+  if(!response.ok){const error=await response.json().catch(()=>null);throw new Error(typeof error?.detail==='string'?error.detail:response.status===401?'Staff session expired or invalid credentials':[502,503,504].includes(response.status)?unreachable:'Request failed ('+response.status+')');}
   return (format==='blob'?response.blob():response.json()) as Promise<T>;
  };
 }

@@ -3,10 +3,12 @@ import {Api, Program} from './api';
 
 const topics = {
   overview: 'Summarize the ledger',
+  funding_balance: 'Remaining cash and purchasing credits',
   cash_balance: 'Remaining cash',
   credit_balance: 'Remaining purchasing credits',
   budget_balance: 'Remaining program budgets',
   year_spending: 'Spending this academic year',
+  this_month: 'Spending this month so far',
   last_month: 'Spending last month',
   expiring: 'Funding expiring soon',
   unused: 'Funding with an unused balance',
@@ -17,7 +19,7 @@ const topics = {
 };
 
 type Source = 'Reports' | 'Financial insights' | 'Funding & grants' | 'Transactions';
-type Answer = {status: 'clarify'; message: string} | {
+type Answer = {status: 'clarify' | 'unsupported'; message: string} | {
   status: 'answered';
   title: string;
   facts: string[];
@@ -59,7 +61,7 @@ export function FinanceAssistant({api, year, programs, openPage}: {
   return <>
     <section className="panel">
       <h2>Ask about the ledger</h2>
-      <p>The offline assistant recognizes common finance questions and answers from the staff ledger.</p>
+      <p>The offline assistant answers common questions about this ledger’s balances, spending, budgets and funding. It does not answer general questions.</p>
       <label>Program for assistant<select value={program} disabled={busy} onChange={event => {
         setProgram(event.target.value);
         setAnswer(null);
@@ -84,7 +86,7 @@ export function FinanceAssistant({api, year, programs, openPage}: {
       </form>
       {busy && <p role="status">Reading the ledger…</p>}
       {error && <p role="alert" className="error">{error}</p>}
-      {answer?.status === 'clarify' && <p role="status">{answer.message}</p>}
+      {answer && answer.status !== 'answered' && <p role="status">{answer.message}</p>}
     </section>
     {answer?.status === 'answered' && <section className="panel" aria-live="polite">
       <h2>{answer.title}</h2>

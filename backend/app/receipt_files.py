@@ -4,6 +4,8 @@ import base64
 import binascii
 from hashlib import sha256
 from io import BytesIO
+import logging
+import re
 from urllib.parse import quote
 import warnings
 
@@ -11,9 +13,80 @@ from fastapi import Depends, HTTPException, Request, Response
 from PIL import Image
 import psycopg
 from pydantic import BaseModel, Field, ValidationError
+from pypdf import PdfReader
+from pypdf.generic import ArrayObject, DictionaryObject
 
 MAX_BYTES = 5_000_000
 MAX_PIXELS = 24_000_000
+MAX_PDF_PAGES = 50
+PDF_HEADER = re.compile(rb"%PDF-(?:1\.[0-7]|2\.0)\s")
+# Names that make a viewer run code, open other programs or unpack hidden files. Stream bodies
+# hold compressed binary data where short names like /JS appear by chance, so skip them.
+PDF_STREAM_BODY = re.compile(rb"\bstream\r?\n.*?\bendstream\b", re.S)
+PDF_ACTIVE_NAMES = re.compile(rb"/(?:JavaScript|JS|Launch|EmbeddedFiles?|RichMedia|XFA)(?![A-Za-z0-9#])")
+PDF_ACTIVE_ACTIONS = {"/JavaScript", "/Launch", "/ImportData", "/RichMediaExecute"}
+INVALID_PDF = "Choose a complete, readable PDF receipt. This file is damaged or is not a real PDF."
+ACTIVE_PDF = ("This PDF contains scripts, launch actions or embedded files. "
+              "Print or save the receipt as a new PDF, then attach that copy.")
+LOCKED_PDF = "This PDF is password-protected. Save an unprotected copy of the receipt, then attach it."
+LONG_PDF = f"PDF receipts can have at most {MAX_PDF_PAGES} pages. Attach the pages for this purchase only."
+# pypdf reports recoverable structure problems as log warnings; the upload result is what matters.
+logging.getLogger("pypdf").setLevel(logging.ERROR)
+
+
+class PdfRejected(Exception):
+    """A PDF that opened but must not be stored."""
+
+
+def unsafe_action(action):
+    action = action.get_object() if action is not None else None
+    return isinstance(action, DictionaryObject) and action.get("/S") in PDF_ACTIVE_ACTIONS
+
+
+def check_pdf(data):
+    """Open the PDF with a real parser and confirm it is a complete, passive document.
+
+    The app never renders receipts, but staff open downloads in their own viewer, so the
+    file must parse into a catalog with at least one page and carry no active content.
+    """
+    if not PDF_HEADER.match(data) or not data.rstrip(b"\x00\t\n\x0c\r ").endswith(b"%%EOF"):
+        raise ValueError
+    if PDF_ACTIVE_NAMES.search(PDF_STREAM_BODY.sub(b" ", data)):
+        raise PdfRejected(ACTIVE_PDF)
+    reader = PdfReader(BytesIO(data), strict=False)
+    if reader.is_encrypted and not reader.decrypt(""):
+        raise PdfRejected(LOCKED_PDF)
+    catalog = reader.trailer["/Root"].get_object()
+    if catalog.get("/Type") != "/Catalog":
+        raise ValueError
+    names = catalog.get("/Names")
+    names = names.get_object() if names is not None else {}
+    form = catalog.get("/AcroForm")
+    form = form.get_object() if form is not None else {}
+    if ("/JavaScript" in names or "/EmbeddedFiles" in names or "/AA" in catalog
+            or "/XFA" in form or unsafe_action(catalog.get("/OpenAction"))):
+        raise PdfRejected(ACTIVE_PDF)
+    pages = reader.pages
+    if not pages:
+        raise ValueError
+    if len(pages) > MAX_PDF_PAGES:
+        raise PdfRejected(LONG_PDF)
+    for page in pages:
+        # Each page must resolve to a sized page object; fabricated trees fail here.
+        if page.mediabox.width <= 0 or page.mediabox.height <= 0:
+            raise ValueError
+        if "/AA" in page:
+            raise PdfRejected(ACTIVE_PDF)
+        annotations = page.get("/Annots")
+        annotations = annotations.get_object() if annotations is not None else []
+        for annotation in annotations if isinstance(annotations, ArrayObject) else []:
+            annotation = annotation.get_object()
+            if (isinstance(annotation, DictionaryObject) and (
+                    annotation.get("/Subtype") == "/FileAttachment" or "/AA" in annotation
+                    or unsafe_action(annotation.get("/A")))):
+                raise PdfRejected(ACTIVE_PDF)
+
+
 METADATA = """r.id,r.purchase_id,r.original_name,r.media_type,r.sha256,r.uploaded_at,r.uploaded_by,
  r.replaces_id,r.replacement_reason,octet_length(r.contents) AS bytes"""
 
@@ -47,8 +120,15 @@ def decode(upload):
         raise HTTPException(422, "Invalid receipt file encoding") from None
     if not 1 <= len(data) <= MAX_BYTES:
         raise HTTPException(422, "Receipt files must be between 1 byte and 5 MB")
-    # PDFs are stored as opaque attachments and always downloaded, never rendered by the app.
-    if data.startswith((b"%PDF-1.", b"%PDF-2.0")) and data.rstrip().endswith(b"%%EOF"):
+    # PDFs are parsed to prove they are complete documents, then stored and always
+    # downloaded as attachments; the app never renders them.
+    if data.startswith(b"%PDF-"):
+        try:
+            check_pdf(data)
+        except PdfRejected as rejected:
+            raise HTTPException(422, str(rejected)) from None
+        except Exception:  # pypdf raises many error types for damaged or fabricated files.
+            raise HTTPException(422, INVALID_PDF) from None
         return name, "application/pdf", data
     try:
         with warnings.catch_warnings():

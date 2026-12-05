@@ -1,6 +1,8 @@
+import logging
 import os
 import re
 import secrets
+import time
 from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
@@ -13,12 +15,14 @@ from fastapi import FastAPI, APIRouter, Depends, HTTPException, Request, Respons
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from hashlib import sha256
-from .assistant import MODEL, Topic, answer, mentioned_programs
-from .credentials import hash_password,verify_password,validate_password
+from .assistant import Topic, answer, interpret, mentioned_programs, month_label
+from .credentials import DAMAGED_CREDENTIAL,hash_password,is_valid_hash,verify_password,validate_password
 from pydantic import BaseModel, Field
 from .rules import restriction_allows, spending_restriction, validate_purchase
 from .suggestions import suggest_allocations
 from .receipt_files import register_receipts
+
+log = logging.getLogger("asufc")
 
 def db():
     return psycopg.connect(row_factory=dict_row)
@@ -26,19 +30,47 @@ def db():
 def initialize_schema(connection):
     connection.execute(Path(__file__).with_name("schema.sql").read_text(encoding="utf-8"))
 
+DATABASE_STARTUP_WAIT=30
+
+def connect_at_startup():
+    # The database can finish starting a little after the API (for example after a restart).
+    deadline=time.monotonic()+DATABASE_STARTUP_WAIT
+    while True:
+        try:
+            return db()
+        except psycopg.OperationalError:
+            if time.monotonic()>=deadline:
+                log.error("Could not connect to the finance database. Check that PostgreSQL is running and the PG* settings are correct.")
+                raise
+            time.sleep(1)
+
 @asynccontextmanager
 async def lifespan(app):
-    with db() as conn:
+    with connect_at_startup() as conn:
         initialize_schema(conn)
         conn.execute("SELECT pg_advisory_xact_lock(2663002)")
         user=os.environ.get("STAFF_USER","staff")
-        if not conn.execute("SELECT 1 FROM staff_credential WHERE username=%s",(user,)).fetchone():
+        stored=conn.execute("SELECT password_hash FROM staff_credential WHERE username=%s",(user,)).fetchone()
+        if not stored:
             password=os.environ.get("STAFF_PASSWORD","")
             validate_password(password)
             conn.execute("INSERT INTO staff_credential(username,password_hash) VALUES (%s,%s)",(user,hash_password(password)))
+        elif not is_valid_hash(stored["password_hash"]):
+            # The bootstrap password must not silently replace a changed password.
+            log.error("The stored staff password record is damaged. Run `python -m app.reset_password` to recover.")
     yield
 
 COOKIE="asufc_session"
+
+def staff_password_hash(c,user):
+    """Return the stored hash, or stop with recovery guidance when it is missing or damaged."""
+    row=c.execute("SELECT password_hash FROM staff_credential WHERE username=%s",(user,)).fetchone()
+    if not row or not is_valid_hash(row["password_hash"]):
+        # Not a failed sign-in: no password can match, so do not consume the throttle.
+        log.error("The stored staff password record is missing or damaged. Run `python -m app.reset_password`.")
+        raise HTTPException(503,DAMAGED_CREDENTIAL)
+    return row["password_hash"]
+
 def token_hash(token):
     return sha256(token.encode()).hexdigest()
 
@@ -60,6 +92,19 @@ async def safe_validation_error(request: Request, exc: RequestValidationError):
     # Validation errors must not echo credentials, uploaded data or arbitrary input.
     return JSONResponse(status_code=422,content={"detail":"Invalid request fields or values"},headers={"Cache-Control":"no-store"})
 
+DATABASE_UNAVAILABLE=("The finance database is unavailable. Each change is saved completely or not at all, "
+                      "so no record was partly saved. Refresh when the database is back to check whether your last change was recorded.")
+CONCURRENT_CHANGE="Another change to the same records was being saved at the same time. Nothing was saved; refresh and try again."
+
+@app.exception_handler(psycopg.OperationalError)
+@app.exception_handler(psycopg.InterfaceError)
+async def database_unavailable(request: Request, exc: psycopg.Error):
+    # Connection loss, shutdown or a lost lock race. Transactions roll back, so report it plainly.
+    if isinstance(exc, psycopg.errors.TransactionRollback):
+        return JSONResponse(status_code=409,content={"detail":CONCURRENT_CHANGE},headers={"Cache-Control":"no-store"})
+    log.error("Database unavailable during %s %s: %s", request.method, request.url.path, type(exc).__name__)
+    return JSONResponse(status_code=503,content={"detail":DATABASE_UNAVAILABLE},headers={"Cache-Control":"no-store","Retry-After":"5"})
+
 class Login(BaseModel):
     username: str = Field(max_length=200)
     password: str = Field(max_length=1024)
@@ -74,8 +119,8 @@ def login(p: Login,request: Request,response: Response):
         c.execute("DELETE FROM staff_login_attempt WHERE attempted_at<now()-interval '15 minutes'")
         attempts=c.execute("SELECT count(*) AS n FROM staff_login_attempt").fetchone()["n"]
         if attempts>=10: raise HTTPException(429,"Too many attempts; try again in 15 minutes")
-        credential=c.execute("SELECT password_hash FROM staff_credential WHERE username=%s",(user,)).fetchone()
-        valid=secrets.compare_digest(p.username.encode(),user.encode()) & verify_password(p.password,credential["password_hash"])
+        stored=staff_password_hash(c,user)
+        valid=secrets.compare_digest(p.username.encode(),user.encode()) & verify_password(p.password,stored)
         if not valid:
             c.execute("INSERT INTO staff_login_attempt DEFAULT VALUES")
         else:
@@ -216,24 +261,41 @@ def programs():
     with db() as c:
         return c.execute("SELECT * FROM program ORDER BY code").fetchall()
 
+PROGRAM_CODE = re.compile(r"[A-Z0-9][A-Z0-9&_-]{1,39}")
+
 class ProgramCreate(BaseModel):
-    code: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9&_-]{0,39}$")
-    name: str = Field(min_length=1, max_length=120)
+    code: str = Field(max_length=100)
+    name: str = Field(max_length=500)
 
 @router.post("/programs", status_code=201)
 def add_program(program: ProgramCreate):
-    name = program.name.strip()
-    if not name: bad("Enter a program name")
+    """The only way to add a program: one rule set, case-insensitive uniqueness and an audit entry."""
+    code = program.code.strip().upper()
+    name = " ".join(program.name.split())
+    if not PROGRAM_CODE.fullmatch(code):
+        bad("Program codes need 2 to 40 letters, numbers, &, _ or -, starting with a letter or number")
+    if not name or len(name) > 120 or not name.isprintable():
+        bad("Enter a program name of up to 120 characters on one line")
     with db() as c:
-        row = c.execute("""INSERT INTO program(code,name) VALUES (%s,%s)
-            ON CONFLICT (code) DO NOTHING RETURNING *""", (program.code.upper(), name)).fetchone()
-        if not row: raise HTTPException(409, "That program code already exists")
+        # Serialize program creation so the name check cannot race another request.
+        c.execute("LOCK TABLE program IN SHARE ROW EXCLUSIVE MODE")
+        if c.execute("SELECT 1 FROM program WHERE code=%s", (code,)).fetchone():
+            raise HTTPException(409, "That program code already exists")
+        if c.execute("SELECT 1 FROM program WHERE lower(name)=lower(%s)", (name,)).fetchone():
+            raise HTTPException(409, "A program with that name already exists")
+        row = c.execute("INSERT INTO program(code,name) VALUES (%s,%s) RETURNING *", (code, name)).fetchone()
         audit(c, "program_created", "program", 0, row)
         return row
 
 @router.post("/funding", status_code=201)
 def add_funding(f: Funding):
     with db() as c:
+        # Serialize manual funding creation so a repeated submission from another window or
+        # computer cannot add the same source twice. Further money is recorded as a receipt.
+        c.execute("SELECT pg_advisory_xact_lock(2663003)")
+        if c.execute("SELECT 1 FROM funding WHERE academic_year=%s AND kind=%s AND lower(btrim(name))=lower(btrim(%s))",
+                     (f.academic_year, f.kind, f.name)).fetchone():
+            raise HTTPException(409, "This funding source is already recorded for this year. Record further money as a receipt on it.")
         return save_funding(c, f)
 
 def save_funding(c, f: Funding):
@@ -546,20 +608,14 @@ def ask_assistant(request: AssistantQuestion):
     question = request.question.strip()
     if bool(question) == bool(request.topic):
         bad("Enter a question or select a topic")
-    if question:
-        for start, suffix in re.findall(r"\b(20\d{2})[-–](\d{4}|\d{2})\b", question):
-            year = start + "-" + (start[:2] + suffix if len(suffix) == 2 else suffix)
-            if year != request.year:
-                return {"status": "clarify", "message": "Select the academic year named in your question."}
-        if set(re.findall(r"\b20\d{2}\b", question)) - set(request.year.split("-")):
-            return {"status": "clarify", "message": "Select the academic year named in your question."}
-        if re.search(r"\b(last|next) (academic |financial )?year\b|\b(last|this|next) semester\b", question, re.I):
-            return {"status": "clarify", "message": "Use Reports to select a different year or semester."}
-    topic = request.topic or MODEL.predict(question)
-    if topic is None:
-        return {"status": "clarify", "message": "I couldn’t match that question to a ledger topic. Choose a topic below."}
     catalog = programs()
     names = {program["code"]: program["name"] for program in catalog}
+    topic = request.topic
+    if question:
+        meaning = interpret(question, catalog, request.year, date.today())
+        if meaning.status != "topic":
+            return {"status": meaning.status, "message": meaning.message}
+        topic = meaning.topic
     program = request.program
     matches = mentioned_programs(question, catalog)
     if len(matches) > 1 or (matches and program and program != matches[0]):
@@ -569,6 +625,10 @@ def ask_assistant(request: AssistantQuestion):
     if program and program not in names:
         bad("Unknown program")
     ledger = financial_insights(request.year, program)
+    month = ledger.get({"this_month": "current_month", "last_month": "previous_month"}.get(topic, ""))
+    if month and month["in_year"] is False:
+        return {"status": "clarify", "message": f"{month_label(month['label'])} is outside the {request.year} "
+                "academic year. Select the year that includes it, or use Reports with a date range."}
     title, facts, source = answer(topic, ledger, program, names)
     return {
         "status": "answered", "topic": topic, "title": title, "facts": facts, "source": source,
@@ -798,10 +858,17 @@ def carry_forward(funding_id: int,p: CarryTransfer):
         if source["expiry"] and source["expiry"]<max(dst["starts_on"],date.today()): bad("Funding expires before transfer can be used")
         reserved=c.execute("SELECT COALESCE(sum(cents),0) AS n FROM budget WHERE funding_id=%s",(funding_id,)).fetchone()["n"]
         if p.cents>capacity(c,funding_id)-reserved: bad("Release unused budget allocations before transferring")
-        # A transfer creates a new funding bucket with no new award or receipt.
-        dest=c.execute("""INSERT INTO funding(name,academic_year,kind,expected_cents,received_cents,expiry,eligible_program,eligible_supplier,organization,source_type,recurring,notes,carry_eligible)
-        VALUES (%s,%s,%s,0,0,%s,%s,%s,%s,%s,false,%s,false) RETURNING *""",(source["name"],p.destination_year,source["kind"],source["expiry"],source["eligible_program"],source["eligible_supplier"],source["organization"],source["source_type"],source["notes"])).fetchone()
-        store_funding_eligibility(c, dest["id"], funding_eligibility(c, funding_id))
+        # Active transfers freeze both buckets' restrictions, so a further transfer from the same
+        # source adds to its existing next-year bucket instead of creating a same-named duplicate.
+        # The source is locked above and has the lower id, which keeps the funding lock order.
+        dest=c.execute("""SELECT f.* FROM funding f WHERE f.academic_year=%s AND f.id IN
+          (SELECT destination_id FROM active_funding_transfer WHERE source_id=%s) ORDER BY f.id LIMIT 1 FOR UPDATE""",
+          (p.destination_year,funding_id)).fetchone()
+        if not dest:
+            # A first transfer creates a funding bucket with no new award or receipt.
+            dest=c.execute("""INSERT INTO funding(name,academic_year,kind,expected_cents,received_cents,expiry,eligible_program,eligible_supplier,organization,source_type,recurring,notes,carry_eligible)
+            VALUES (%s,%s,%s,0,0,%s,%s,%s,%s,%s,false,%s,false) RETURNING *""",(source["name"],p.destination_year,source["kind"],source["expiry"],source["eligible_program"],source["eligible_supplier"],source["organization"],source["source_type"],source["notes"])).fetchone()
+            store_funding_eligibility(c, dest["id"], funding_eligibility(c, funding_id))
         transfer=c.execute("INSERT INTO funding_transfer(source_id,destination_id,cents,reason) VALUES (%s,%s,%s,%s) RETURNING *",(funding_id,dest["id"],p.cents,p.reason.strip())).fetchone()
         audit(c,"carried_forward","funding",funding_id,transfer)
         return transfer
@@ -882,18 +949,6 @@ def commit_import(p: ImportWorkbook):
         result=import_rows(c,parsed)
         audit(c,"imported","purchase",result[0],{"purchase_ids":result})
         return {"imported":len(result),"purchase_ids":result}
-
-class NewProgram(BaseModel):
-    code: str = Field(pattern=r"^[A-Z0-9&_-]{2,40}$")
-    name: str = Field(min_length=1,max_length=200)
-
-@router.post("/programs",status_code=201)
-def create_program(p: NewProgram):
-    if not p.name.strip(): bad("Name required")
-    with db() as c:
-        row=c.execute("INSERT INTO program(code,name) VALUES (%s,%s) ON CONFLICT DO NOTHING RETURNING *",(p.code,p.name.strip())).fetchone()
-        if not row: raise HTTPException(409,"Program code already exists")
-        return row
 
 @router.post("/funding-transfers/{transfer_id}/reverse")
 def reverse_transfer(transfer_id: int,p: ChangeReason):
@@ -1024,10 +1079,9 @@ def change_password(p: PasswordChange, request: Request, response: Response):
     with db() as c:
         c.execute("SELECT pg_advisory_xact_lock(2663002)")
         if not c.execute("SELECT 1 FROM staff_session WHERE token_hash=%s AND expires_at>now()",(token_hash(request.cookies[COOKIE]),)).fetchone(): raise HTTPException(401,"Staff session expired")
-        credential=c.execute("SELECT password_hash FROM staff_credential WHERE username=%s",(user,)).fetchone()
         c.execute("DELETE FROM staff_login_attempt WHERE attempted_at<now()-interval '15 minutes'")
         if c.execute("SELECT count(*) AS n FROM staff_login_attempt").fetchone()["n"]>=10: raise HTTPException(429,"Too many attempts")
-        valid=verify_password(p.current_password,credential["password_hash"])
+        valid=verify_password(p.current_password,staff_password_hash(c,user))
         if not valid: c.execute("INSERT INTO staff_login_attempt DEFAULT VALUES")
         else:
             if p.current_password==p.new_password: raise HTTPException(422,"Choose a different password")

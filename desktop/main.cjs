@@ -18,6 +18,22 @@ function stopWithError(message) {
   app.quit();
 }
 
+// Windows permissions and security software usually surface as these file errors.
+function fileProblem(error, target) {
+  if (error?.code === 'EPERM' || error?.code === 'EACCES') {
+    return `ASUFC Finance was not allowed to use ${target}. Check that your Windows account can change this folder, `
+      + 'and ask IT to allow ASUFC Finance in antivirus or Controlled folder access. Then reopen the app.';
+  }
+  if (error?.code === 'ENOENT') {
+    return `An ASUFC Finance program file is missing: ${target}. Security software may have quarantined it. `
+      + 'Restore it from quarantine or reinstall ASUFC Finance, then reopen the app.';
+  }
+  if (error?.code === 'EBUSY') {
+    return `Another program is using ${target}. Close other copies of ASUFC Finance, wait for any antivirus scan to finish, then reopen the app.`;
+  }
+  return `ASUFC Finance could not use ${target} (${error?.code || 'unknown error'}). Reinstall the app or contact support.`;
+}
+
 async function showStaffWindow() {
   const testData = !app.isPackaged && process.env.ASUFC_DESKTOP_TEST_DATA;
   if (testData) {
@@ -26,7 +42,12 @@ async function showStaffWindow() {
     app.setPath('userData', testDirectory);
   }
   const state = path.join(app.getPath('userData'), 'staff-data');
-  mkdirSync(state, { recursive: true, mode: 0o700 });
+  try {
+    mkdirSync(state, { recursive: true, mode: 0o700 });
+  } catch (error) {
+    stopWithError(fileProblem(error, state));
+    return;
+  }
   const launchKey = randomBytes(32).toString('hex');
   const bundle = path.join(app.isPackaged ? process.resourcesPath : __dirname, 'runtime');
   const executable = process.platform === 'win32' ? 'asufc-backend.exe' : 'asufc-backend';
@@ -64,17 +85,24 @@ async function showStaffWindow() {
     item.setSaveDialogOptions({ title: 'Save ASUFC Finance file', defaultPath: path.join(app.getPath('downloads'), item.getFilename()) });
   });
 
-  const child = spawn(path.join(bundle, 'asufc-backend', executable), [
+  const program = path.join(bundle, 'asufc-backend', executable);
+  const child = spawn(program, [
     '--state-dir', state,
     '--postgres-bin', path.join(bundle, 'postgres', 'bin'),
     '--frontend', path.join(bundle, 'frontend'),
   ], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
   runtime = child;
-  child.stderr.pipe(createWriteStream(path.join(state, 'desktop.log'), { flags: 'w', mode: 0o600 }));
+  // The log is best effort: if it is locked or blocked, keep draining the output so the ledger never stalls.
+  const log = createWriteStream(path.join(state, 'desktop.log'), { flags: 'w', mode: 0o600 });
+  log.on('error', () => {
+    child.stderr.unpipe(log);
+    child.stderr.resume();
+  });
+  child.stderr.pipe(log);
   child.stdin.on('error', () => {
     if (!stopping) stopWithError('The local ledger could not connect to the desktop app.');
   });
-  child.on('error', () => stopWithError('The bundled staff runtime could not start. Reinstall the app or contact support.'));
+  child.on('error', error => stopWithError(fileProblem(error, program)));
   child.on('close', () => {
     runtime = undefined;
     if (!stopping) stopWithError('The local ledger stopped. Its log is in the ASUFC Finance application data folder.');

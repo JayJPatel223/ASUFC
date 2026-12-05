@@ -31,7 +31,7 @@ docker compose -p asufc-staff -f docker-compose.yml -f docker-compose.staff.yml 
 Open `http://127.0.0.1:8080` on the host. The gateway binds to loopback, and the API and PostgreSQL stay on the Compose network. Set `ASUFC_STAFF_PORT` in your private Compose environment if port 8080 is taken. The Compose project keeps its own PostgreSQL volume across restarts. Use the separate HTTPS configuration on an approved production host.
 
 ## Web staff credentials
-STAFF_PASSWORD is a one-time bootstrap password (minimum 16 characters); subsequent changes are stored as salted scrypt hashes. Change password in Account; all sessions are revoked. Trusted host operator recovery: `docker compose exec api python -m app.reset_password`. Password is entered interactively, never as a shell argument. Keep STAFF_USER stable; changing it is not an account handover procedure.
+STAFF_PASSWORD is a one-time bootstrap password (minimum 16 characters); subsequent changes are stored as salted scrypt hashes. Change password in Account; all sessions are revoked. Trusted host operator recovery: `docker compose exec api python -m app.reset_password`. If the stored password record is missing or damaged, sign-in returns a recovery message, does not count as a failed attempt and does not overwrite the record; the API also logs the problem at startup. The API waits up to 30 seconds for PostgreSQL at startup. While the database is unreachable, requests return 503 and no change is partly saved. Password is entered interactively, never as a shell argument. Keep STAFF_USER stable; changing it is not an account handover procedure.
 
 ## Funding rules
 
