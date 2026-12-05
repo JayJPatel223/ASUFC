@@ -81,9 +81,15 @@ test('create funding and budget, spend, report, reconcile and void',async({page,
  await page.getByRole('button',{name:'Ask assistant'}).click();
  await expect(page.getByRole('heading',{name:'Recorded cash balance'})).toBeVisible();
  await expect(page.getByText('Remaining across recorded funding sources · $750.00')).toBeVisible();
- await question.fill('Translate a short poem');
+ await question.fill('How much cash and credit do we have left?');
  await page.getByRole('button',{name:'Ask assistant'}).click();
- await expect(page.getByText('I couldn’t match that question to a ledger topic. Choose a topic below.')).toBeVisible();
+ await expect(page.getByRole('heading',{name:'Recorded cash and credit balances'})).toBeVisible();
+ await expect(page.getByText('Cash · $750.00 left across recorded funding sources')).toBeVisible();
+ await expect(page.getByText('Purchasing credits · $0.00 left across recorded funding sources')).toBeVisible();
+ await question.fill('How many students attend Acadia?');
+ await page.getByRole('button',{name:'Ask assistant'}).click();
+ await expect(page.getByText('I can only answer questions about the ASUFC finance ledger', {exact: false})).toBeVisible();
+ await expect(page.getByRole('heading',{name:'Recorded cash and credit balances'})).toHaveCount(0);
  await page.getByLabel('Or choose a topic').selectOption('year_spending');
  await page.getByRole('button',{name:'Show answer'}).click();
  await expect(page.getByRole('heading',{name:'Confirmed spending this academic year'})).toBeVisible();

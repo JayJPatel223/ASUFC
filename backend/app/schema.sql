@@ -93,12 +93,16 @@ ALTER TABLE funding ADD COLUMN IF NOT EXISTS carry_prohibited boolean NOT NULL D
 CREATE TABLE IF NOT EXISTS funding_transfer (
  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
  source_id bigint NOT NULL REFERENCES funding(id),
- destination_id bigint UNIQUE NOT NULL REFERENCES funding(id),
+ destination_id bigint NOT NULL REFERENCES funding(id),
  cents bigint NOT NULL CHECK(cents>0),
  reason text NOT NULL CHECK(length(trim(reason))>0),
  created_at timestamptz NOT NULL DEFAULT now(),
  CHECK(source_id<>destination_id)
 );
+-- Further carry-forwards from the same source add to its existing next-year balance.
+ALTER TABLE funding_transfer DROP CONSTRAINT IF EXISTS funding_transfer_destination_id_key;
+CREATE INDEX IF NOT EXISTS funding_transfer_source_idx ON funding_transfer(source_id);
+CREATE INDEX IF NOT EXISTS funding_transfer_destination_idx ON funding_transfer(destination_id);
 ALTER TABLE budget DROP CONSTRAINT IF EXISTS budget_cents_check;
 ALTER TABLE budget ADD CONSTRAINT budget_cents_check CHECK(cents >= 0);
 

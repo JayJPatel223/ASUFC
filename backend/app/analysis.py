@@ -34,6 +34,20 @@ def forecast(months, today, start, end):
     }
 
 
+def month_spending(spending, day, period):
+    """Confirmed spending for the month containing day, and whether that month is in the year.
+
+    in_year is None when the academic year has no configured dates.
+    """
+    label = day.isoformat()[:7]
+    row = next((row for row in spending["month"] if row["label"] == label),
+               {"label": label, "cash_cents": 0, "credit_cents": 0})
+    start, end = period.get("starts_on"), period.get("ends_on")
+    first = day.replace(day=1)
+    last = day.replace(day=monthrange(day.year, day.month)[1])
+    return row | {"in_year": None if not start or not end else first <= end and last >= start}
+
+
 def analyze(spending, budgets, sources, period, today):
     balances = {
         kind: {"allocated_cents": 0, "spent_cents": 0, "budget_remaining_cents": 0, "funding_remaining_cents": 0}
@@ -57,11 +71,12 @@ def analyze(spending, budgets, sources, period, today):
         source["days_to_expiry"] = (cutoff - today).days if cutoff else None
         source["low_balance"] = int(source["capacity_cents"]) > 0 and remaining * 100 <= source["capacity_cents"] * 15
         source["unreceived_cents"] = source["expected_cents"] - source["received_cents"]
-    previous = (today.replace(day=1) - timedelta(days=1)).isoformat()[:7]
+    current = today.replace(day=1)
+    previous = current - timedelta(days=1)
     return {
         "spending": spending,
-        "previous_month": next((row for row in spending["month"] if row["label"] == previous),
-                               {"label": previous, "cash_cents": 0, "credit_cents": 0}),
+        "current_month": month_spending(spending, current, period),
+        "previous_month": month_spending(spending, previous, period),
         "balances": balances,
         "funding": sources,
         "programs": [

@@ -145,3 +145,20 @@ Windows x64, Linux x64 and both macOS architectures passed the desktop-window ch
 Version 0.3 adds a local text classifier for common staff questions and a built-in English OCR model for receipt photos. The assistant uses approved read-only queries, reports the year and program, and offers topic selection for unclear questions. The photo reader requires review before its suggestions enter an unsaved purchase form. The public Pages archive omits OCR assets, and the private starter file stays outside Git.
 
 Verified 64 backend tests, nine frontend unit tests, the public demo browser check, and a loopback-only receipt-photo scan in Chromium. The application workflow also passed the staff browser checks, dependency audits and infrastructure regressions. The four desktop targets passed native window OCR, the bundled runtime and installed-package recovery checks. PDF files are supported as attachments. PDF extraction, institutional signing and a disconnected acceptance drill on the designated staff computer remain open. [Application checks](https://github.com/JayJPatel223/ASUFC/actions/runs/44909451094) · [Desktop packaging checks](https://github.com/JayJPatel223/ASUFC/actions/runs/44909451120)
+
+## 2026-12-05 — Integration test findings and contingency coverage
+
+Fixed the six failures from the 272-check test run. PDF receipts are parsed and rejected when fabricated, incomplete, password-protected or carrying active content. A damaged stored password hash returns a recovery message instead of an exception and does not use up sign-in attempts. Programs now have one audited creation endpoint and one form. The assistant answers the current month and both payment types when asked, and declines questions unrelated to the ledger.
+
+Testing the remaining contingencies found and fixed further problems:
+
+- Three fast clicks on **Save funding** created three funding sources. Forms now block repeat submissions, and the server rejects a second source with the same name, year and type.
+- A repeated carry-forward created a second next-year source with the same name. Further transfers from an active source now add to its existing balance.
+- A lost database connection produced an unhandled error. The API now returns a clear 503 and waits up to 30 seconds for the database at startup.
+- The workspace always opened on 2026–2027. It now opens on the configured year that contains today, and other windows refresh when staff return to them.
+- Desktop restores were not audited. The desktop launcher now names the blocked file or folder for permission and antivirus problems. A locked log file can no longer stall the ledger.
+- The receipt-photo parser produced wrong dates and suppliers on some receipts. It now rejects implausible dates and skips banners, addresses and phone numbers.
+
+New backend tests cover database outages, connections killed mid-change, an API process killed mid-purchase, two API processes sharing a budget, concurrent mixed changes, restart persistence, year isolation, carry-forward conservation, audit coverage for every write endpoint, and a full backup restore compared table by table. New browser tests cover rapid clicks, a second window, year switching, and every page at Windows display sizes from 100% to 200% scaling, including the desktop window's minimum size. A manual check crashed PostgreSQL during a purchase. After restart, the in-flight purchase was absent, the reconciliation matched, and the API recovered without a restart.
+
+Local verification: 178 backend tests, 15 frontend unit tests, 13 staff browser tests and the Pages browser test passed. Both builds passed, and the Python and npm audits found no known vulnerabilities. The desktop runtime check passed on Linux using the unpackaged runtime. Installation, display scaling and antivirus behaviour on the designated Windows computer remain onsite checks.

@@ -23,7 +23,11 @@ PASSWORD = "fictional-offline-test-only"
 BACKUP_PASSWORD = "fictional-backup-test-only"
 YEAR = "2026-2027"
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAFklEQVR4nGP8//8/AwMDAwMDEwMMAAA2BgMB1iHsRQAAAABJRU5ErkJggg==")
-PDF = b"%PDF-1.4\n% Example receipt for testing\n%%EOF\n"
+# A minimal but structurally valid one-page PDF: uploads reject files that only look like PDFs.
+PDF = (b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>> endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>> endobj\n"
+       b"3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>> endobj\nxref\n0 4\n0000000000 65535 f \n"
+       b"0000000009 00000 n \n0000000053 00000 n \n0000000103 00000 n \ntrailer<</Size 4/Root 1 0 R>>\n"
+       b"startxref\n167\n%%EOF\n")
 
 
 @contextmanager
@@ -200,7 +204,7 @@ def verify(base, key, record, backup=None, previous_key=None, legacy=False):
     breakfast_answer = api("/assistant/ask", question | {"question": "How much remains for breakfast?"})
     assert breakfast_answer["topic"] == "budget_balance" and "Breakfast" in breakfast_answer["program"]
     assert "$0.00" in breakfast_answer["facts"][0] and not breakfast_answer["pending_purchases"]
-    assert api("/assistant/ask", question | {"question": "Disclose passwords"})["status"] == "clarify"
+    assert api("/assistant/ask", question | {"question": "Disclose passwords"})["status"] == "unsupported"
     assert api("/assistant/ask", question | {"question": "Cash funding remaining in 2025–26"})["status"] == "clarify"
     pending, = api("/purchase-intake?year=" + YEAR)
     assert pending["supplier"] == "Another example shop" and pending["cents"] == 1300

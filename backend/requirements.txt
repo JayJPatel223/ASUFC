@@ -6,3 +6,4 @@ openpyxl>=3.1,<4
 defusedxml>=0.7.1,<1
 cryptography>=50,<51
 pillow>=13,<14
+pypdf>=7.2,<8

@@ -93,6 +93,12 @@ class Frames:
             raise BackupError("The backup passphrase is incorrect or the file is damaged") from None
 
 
+def restored_counts(connection):
+    """Row counts of the financial tables, for the restore audit entry."""
+    return {table: connection.execute(sql.SQL("SELECT count(*) AS n FROM {}").format(sql.Identifier("public", table))).fetchone()["n"]
+            for table in TABLES if table not in ("staff_credential", "audit_event")}
+
+
 def columns_by_table(connection):
     columns = {table: [] for table in TABLES}
     for row in connection.execute("""SELECT table_name,column_name FROM information_schema.columns

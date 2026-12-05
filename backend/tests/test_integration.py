@@ -2,26 +2,9 @@
 import os
 from datetime import date, timedelta
 import pytest
+from conftest import create, requires_database
 
-pytestmark = pytest.mark.skipif(os.getenv("ASUFC_TEST_DATABASE") != "1", reason="Requires disposable PostgreSQL database")
-@pytest.fixture
-def client():
-    from app.main import app, db
-    from app.credentials import hash_password
-    from fastapi.testclient import TestClient
-    assert os.environ["PGDATABASE"] == "asufc_test"
-    with TestClient(app) as client:
-        with db() as conn:
-            conn.execute("TRUNCATE staff_session,staff_login_attempt,funding_transfer,semester,academic_period,purchase_correction,funding_receipt,audit_event,purchase_void,allocation,purchase,budget,funding RESTART IDENTITY CASCADE")
-            conn.execute("UPDATE staff_credential SET password_hash=%s WHERE username=%s",(hash_password(os.environ["STAFF_PASSWORD"]),os.environ["STAFF_USER"]))
-        client.headers["X-ASUFC-Request"]="1"
-        assert client.post("/auth/login",json={"username":os.environ["STAFF_USER"],"password":os.environ["STAFF_PASSWORD"]}).status_code==200
-        yield client
-
-def create(client,path,data):
-    r=client.post(path,json=data)
-    assert r.status_code==201,r.text
-    return r.json()
+pytestmark = requires_database
 
 def test_financial_workflow(client):
     f=create(client,"/funding",dict(name="Fictional test grant",academic_year="2026-2027",kind="cash",expected_cents=100000,received_cents=60000))
